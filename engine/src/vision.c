@@ -1,5 +1,6 @@
 /* vision.c -- ViT vision projector for Qwen3.5/3.8 (qwen3vl) and Inkling-2-Mini (inkling2v). */
 #define COBJMACROS
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -15,6 +16,12 @@
 #include "gen.h"
 #include "gguf.h"
 #include "vision.h"
+
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+#ifdef __linux__
+#include <webp/decode.h>
+#endif
 
 #define VIS_MAX_BLK 64
 #define VIS_CACHE_N 8
@@ -652,9 +659,27 @@ done:
 }
 #else
 static uint8_t *decode_image_rgb(vision_ctx *vc, const uint8_t *data, size_t nbytes, uint32_t *ow, uint32_t *oh, char *err, size_t errn) {
-  (void)vc; (void)data; (void)nbytes; (void)ow; (void)oh;
-  snprintf(err, errn, "image decoding requires Windows WIC");
-  return NULL;
+  (void)vc;
+  if (nbytes > (size_t)INT_MAX) { snprintf(err, errn, "image too large"); return NULL; }
+  int w = 0, h = 0, comp = 0;
+  unsigned char *px = stbi_load_from_memory(data, (int)nbytes, &w, &h, &comp, 3);
+  if (!px && nbytes >= 12 && !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4)) {
+    if (!WebPGetInfo(data, nbytes, &w, &h)) { snprintf(err, errn, "webp: invalid header"); return NULL; }
+    if (!w || !h || w > 16384 || h > 16384) { snprintf(err, errn, "invalid image dimensions %dx%d", w, h); return NULL; }
+    const size_t n = (size_t)w * (size_t)h * 3u;
+    px = malloc(n);
+    if (!px) { snprintf(err, errn, "out of memory for RGB image"); return NULL; }
+    if (!WebPDecodeRGBInto(data, nbytes, px, n, (int)((size_t)w * 3u))) { free(px); snprintf(err, errn, "webp: decode failed"); return NULL; }
+  }
+  if (!px) { snprintf(err, errn, "stb_image cannot decode image: %s", stbi_failure_reason()); return NULL; }
+  if (!w || !h || w > 16384 || h > 16384) { stbi_image_free(px); snprintf(err, errn, "invalid image dimensions %dx%d", w, h); return NULL; }
+  const size_t n = (size_t)w * (size_t)h * 3u;
+  uint8_t *rgb = malloc(n);
+  if (!rgb) { stbi_image_free(px); snprintf(err, errn, "out of memory for RGB image"); return NULL; }
+  memcpy(rgb, px, n);
+  stbi_image_free(px);
+  *ow = (uint32_t)w, *oh = (uint32_t)h;
+  return rgb;
 }
 #endif
 

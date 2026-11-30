@@ -1844,7 +1844,8 @@ int model_load_dspark(model *m, gguf_file *g) {
   load_mat(&d->mk_rnn_proj, g, "markov.rnn_proj.weight", 3u * r, 2u * r + 2u * d->dim, &wb, 1);
   load_mat(&d->mk_hidden_out, g, "markov.hidden_out.weight", d->dim, r, &wb, 1);
   load_mat(&d->mk_w1, g, "markov.w1.weight", d->vocab, r, &wb, 1);
-  d->mk_w1.host = 1; /* 54.7 MB embedding table (1 row/step): pin in host memory to save VRAM */
+  const char *dwh = getenv("IE_DS_W1_HOST");
+  d->mk_w1.host = !(dwh && dwh[0] == '0'); /* 54.7 MB embedding table (1 row/step): pin in host memory to save VRAM */
   if (ie_mat_sink) {
     ie_mat_sink(&d->mk_rnn_proj);
     ie_mat_sink(&d->mk_hidden_out);
@@ -2734,14 +2735,16 @@ void graph_cap_exp_gu(graph *g, const model *m) {
     }
   }
   /* (3) Prepared Wave 10 H02 hook (inactive until bit 113 atomic-scatter IQ4_NL prefill is enabled): cap exp_down to 16 rows. */
+  const char *env_repack = getenv("IE_INKLING_IQ4_REPACK");
   const int has_iq4_scatter =
       !getenv("IE_GEMV_NOBATCH") && !getenv("IE_GEMM_RQ_EXP_NO") &&
+      (env_repack && *env_repack && atoi(env_repack) == 0) &&
       (((mask2 >> (113u - 64u)) & 1ULL) != 0ULL);
   if (has_iq4_scatter) {
     for (uint32_t i = 0; i + 1u < g->n_ops; i++) {
       const op *o0 = &g->ops[i], *o1 = &g->ops[i + 1u];
       if (o0->kind != OP_GEMV_EXP || o1->kind != OP_MOE_SUM) continue;
-      if (!o0->w || o0->w->kind != MAT_RAWQ || o0->w->sub != 20u) continue;
+      if (!o0->w || (o0->w->kind != MAT_IQ4NL && (o0->w->kind != MAT_RAWQ || o0->w->sub != 20u))) continue;
       if (o1->a != o0->b || o0->b < 0 || o1->aoff != 0u || o0->boff != 0u) continue;
       if (buf_used_outside(g, o0->b, i, i + 1u)) continue;
       buf *b = &g->bufs[o0->b];
@@ -3782,19 +3785,21 @@ void graph_build(graph *g, const model *m, uint32_t n_ctx, uint32_t T, int mtp) 
 
   /* RoPE tables: theta_i = pos * base^(-2i/n_rot), i < n_rot / 2 */
   uint32_t h2 = m->n_rot / 2;
-  g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4);
-  g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4);
-  double *inv_freq = h2 ? malloc((size_t)h2 * sizeof(double)) : NULL;
-  if (h2 && !inv_freq) ie_die("graph_build: out of memory");
-  for (uint32_t i = 0; i < h2; i++)
-    inv_freq[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
-  for (uint32_t p = 0; p < n_ctx; p++)
-    for (uint32_t i = 0; i < h2; i++) {
-      double th = (double)p * inv_freq[i];
-      g->rope_cos[p * h2 + i] = (float)cos(th);
-      g->rope_sin[p * h2 + i] = (float)sin(th);
-    }
-  free(inv_freq);
+  if (h2) {
+    g->rope_cos = ie_alloc((size_t)n_ctx * h2 * 4);
+    g->rope_sin = ie_alloc((size_t)n_ctx * h2 * 4);
+    double *inv_freq = malloc((size_t)h2 * sizeof(double));
+    if (!inv_freq) ie_die("graph_build: out of memory");
+    for (uint32_t i = 0; i < h2; i++)
+      inv_freq[i] = pow((double)m->rope_base, -2.0 * (double)i / (double)m->n_rot);
+    for (uint32_t p = 0; p < n_ctx; p++)
+      for (uint32_t i = 0; i < h2; i++) {
+        double th = (double)p * inv_freq[i];
+        g->rope_cos[p * h2 + i] = (float)cos(th);
+        g->rope_sin[p * h2 + i] = (float)sin(th);
+      }
+    free(inv_freq);
+  }
 }
 
 void graph_free(graph *g) {

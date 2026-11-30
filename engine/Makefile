@@ -6,7 +6,7 @@
 CC      ?= gcc
 CXX     ?= g++
 CFLAGS  ?= -std=c11 -O3 -march=native -Wall -Wextra -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -Wno-unused-function
-LDLIBS  = -lm -ldl
+LDLIBS  = -lm -ldl -lwebp
 PYTHON  ?= python3
 
 GPU_CC     ?= clang
@@ -18,7 +18,7 @@ GPU_CFLAGS = -x c -std=c11 -Wall -Wextra --target=amdgcn-amd-amdhsa -mcpu=$(GPU_
 B = build
 ENGINE_SRC = src/common.c src/gguf.c src/model.c src/plan.c src/cpu.c src/hip.c src/gen.c prof/sm_profiler.c
 SRC = $(ENGINE_SRC) src/main.c
-HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h
+HDR = src/common.h src/gguf.h src/model.h src/backend.h src/gen.h core/ie_core.h core/ie_ext.h src/iq3s_grid.h $(B)/ie_mk_gen.h prof/sm_profiler.h $(wildcard src/*.inc)
 CFLAGS += -I$(B)
 
 all: $(B)/ie-run $(B)/ie-serve $(B)/smp_demo $(B)/smp_demo.hsaco $(B)/ie_kernels.hsaco $(B)/ie_kernels_q8.hsaco $(B)/ie_kernels_q4.hsaco $(B)/ie_inkling_kernels.hsaco $(B)/ie_saluki_kernels.hsaco $(B)/ie_vision_kernels.hsaco $(B)/ie_mk.hsaco $(B)/ie_mk_mtp.hsaco $(B)/ie_mk_flint.hsaco $(B)/ie_mk_flintl.hsaco $(B)/ie_mk_inkling.hsaco $(B)/ie_mk_inkling_ver.hsaco
@@ -27,7 +27,7 @@ $(B):
 	mkdir -p $(B)
 
 $(B)/ie-run: $(SRC) $(HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(LDLIBS) -lpthread
 
 # ie-serve: the OpenAI-compatible HTTP server (SERVE.md)
 SERVE_SRC = $(ENGINE_SRC) src/tok.c src/json.c src/chat.c src/vision.c src/serve.c
@@ -37,7 +37,7 @@ $(B)/ie-serve: $(SERVE_SRC) $(SERVE_HDR) | $(B)
 
 # The prompt cache of gen_run (also in make test, on the CPU)
 $(B)/cache_check: tools/cache_check.c $(ENGINE_SRC) $(HDR) | $(B)
-	$(CC) $(CFLAGS) -o $@ tools/cache_check.c $(ENGINE_SRC) $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ tools/cache_check.c $(ENGINE_SRC) $(LDLIBS) -lpthread
 
 # The chat template: tools/chat_check.py TEMPLATE.txt build/chat_render (SERVE.md section 6)
 $(B)/chat_render: tools/chat_render.c src/chat.c src/json.c src/chat.h src/json.h | $(B)

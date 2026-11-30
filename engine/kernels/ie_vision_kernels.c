@@ -2,7 +2,6 @@
  * Standalone code object (build/ie_vision_kernels.hsaco), leaving base LLM/Saluki hsacos untouched.
  * All kernels launch with 256 threads per workgroup (8 waves of 32). */
 #include <stdbool.h>
-#include <stdint.h>
 
 #define G __attribute__((address_space(1)))
 #define LDS __attribute__((address_space(3), loader_uninitialized))

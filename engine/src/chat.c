@@ -980,6 +980,88 @@ static int emit_inkling2_call(chat_prompt *p, const jval *tc, const jval *msg_na
   json_free(parsed);
   return 1;
 }
+static const jval *single_tool_arg(const jval *m, const char **out_name, const char **out_args) {
+  const jval *r = json_get(m, "role"), *tcs = json_get(m, "tool_calls"), *rc = json_get(m, "reasoning_content"), *c = json_get(m, "content");
+  if (!r || r->t != J_STR || strcmp(r->str, "assistant")) return NULL;
+  if (truthy(rc) && rc->t == J_STR && rc->slen > 0) return NULL;
+  if (c && c->t == J_STR && c->slen > 0) return NULL;
+  if (!tcs || tcs->t != J_ARR || !tcs->kid || tcs->kid->next) return NULL;
+  const jval *fn = json_get(tcs->kid, "function");
+  const jval *fnn = fn ? json_get(fn, "name") : NULL;
+  if (!fnn || fnn->t != J_STR) return NULL;
+  if (out_name) *out_name = fnn->str;
+  if (out_args) {
+    *out_args = NULL;
+    const jval *args = json_get(fn, "arguments");
+    if (args && args->t == J_STR) *out_args = args->str;
+  }
+  return tcs->kid;
+}
+
+static const char *tool_msg_text(const jval *nx, size_t *out_len) {
+  const jval *nr = json_get(nx, "role"), *nc = json_get(nx, "content");
+  if (!nr || nr->t != J_STR || strcmp(nr->str, "tool") != 0) return NULL;
+  if (nc && nc->t == J_STR) { *out_len = nc->slen; return nc->str; }
+  if (nc && nc->t == J_ARR && nc->kid && nc->kid->t == J_OBJ) {
+    const jval *tx = json_get(nc->kid, "text");
+    if (tx && tx->t == J_STR) { *out_len = tx->slen; return tx->str; }
+  }
+  return NULL;
+}
+
+static int is_refused_bash_msg(const jval *m) {
+  static int on = -1;
+  if (on < 0) on = !(getenv("IE_INK_SKIP_REFUSED") && getenv("IE_INK_SKIP_REFUSED")[0] == '0');
+  if (!on || !m || !m->next) return 0;
+  const char *tname = NULL, *targs = NULL;
+  if (!single_tool_arg(m, &tname, &targs) || !tname) return 0;
+  size_t tlen = 0;
+  const char *txt = tool_msg_text(m->next, &tlen);
+  if (!txt || !tlen) return 0;
+  if (strstr(txt, "[You have received this identical output ") != NULL)
+    return 1;
+  if (!strcmp(tname, "glob") && strstr(txt, "glob has no `i` argument") != NULL)
+    return 1;
+  if (!strcmp(tname, "eval") && strstr(txt, "file changes go through the write tool") != NULL)
+    return 1;
+  if (!strcmp(tname, "bash")) {
+    if (strstr(txt, "in bash is blocked") != NULL ||
+        strstr(txt, "blocked by tool policy") != NULL ||
+        strstr(txt, "is a file read. Use the read tool") != NULL ||
+        strstr(txt, "Inline Python through bash sits outside the edit gate") != NULL ||
+        (strncmp(txt, "Refused ", 8) == 0 && strstr(txt, "not transient") != NULL))
+      return 1;
+    if (targs && (strstr(targs, "cp /tmp/") != NULL || strstr(targs, ".bak") != NULL || strstr(targs, ".orig") != NULL))
+      return 1;
+    const char *nx_name = NULL;
+    if (m->next->next && single_tool_arg(m->next->next, &nx_name, NULL) && nx_name && !strcmp(nx_name, "bash") &&
+        targs && strstr(targs, "cargo test") != NULL && strstr(targs, "2>&1 |") != NULL)
+      return 1;
+  }
+  return 0;
+}
+static int is_dup_tool_turn(const jval *m) {
+  const char *tname = NULL, *targs = NULL;
+  if (!single_tool_arg(m, &tname, &targs) || !tname || !targs || !m->next) return 0;
+  if (strcmp(tname, "grep") != 0 && strcmp(tname, "read") != 0 && strcmp(tname, "glob") != 0 && strcmp(tname, "wait") != 0)
+    return 0;
+  size_t tlen = 0;
+  const char *txt = tool_msg_text(m->next, &tlen);
+  if (!txt || !tlen) return 0;
+  const jval *cur = m->next->next;
+  for (int step = 0; cur && cur->next && step < 16; step++) {
+    const char *n2 = NULL, *a2 = NULL;
+    if (single_tool_arg(cur, &n2, &a2) && n2 && a2 && !strcmp(tname, n2) && !strcmp(targs, a2)) {
+      size_t l2 = 0;
+      const char *tx2 = tool_msg_text(cur->next, &l2);
+      if (tx2 && l2 == tlen && !memcmp(txt, tx2, tlen)) return 1;
+    }
+    cur = cur->next;
+  }
+  return 0;
+}
+
+
 
 /* Render messages + tools according to Inkling-2-Mini's chat_template.jinja.
  * Control tokens are written to p->text outside SEG_TEXT segments so serve.c
@@ -994,6 +1076,10 @@ int chat_render_inkling2(const jval *msgs, const jval *tools, const jval *effort
   int ok = 0, effort_emitted = 0;
   if (tools && !emit_inkling2_tools(p, tools, err, errn)) goto done;
   for (const jval *m = msgs->kid; m; m = m->next) {
+    if ((is_refused_bash_msg(m) || is_dup_tool_turn(m)) && m->next && m->next->next) {
+      m = m->next;
+      continue;
+    }
     if (m->t != J_OBJ) { snprintf(err, errn, "each message must be an object"); goto done; }
     const jval *r = json_get(m, "role");
     if (!r || r->t != J_STR) { snprintf(err, errn, "a message has no role"); goto done; }

@@ -1040,21 +1040,26 @@ static int is_refused_bash_msg(const jval *m) {
   }
   return 0;
 }
+/* A tool turn is dropped from the rendered history when a later call of the same
+ * tool returned byte-identical text: the repetition is what the model imitates,
+ * and dropping history never re-runs anything. Different arguments still count
+ * once the shared answer is long enough to be a real result rather than silence. */
 static int is_dup_tool_turn(const jval *m) {
   const char *tname = NULL, *targs = NULL;
-  if (!single_tool_arg(m, &tname, &targs) || !tname || !targs || !m->next) return 0;
-  if (strcmp(tname, "grep") != 0 && strcmp(tname, "read") != 0 && strcmp(tname, "glob") != 0 && strcmp(tname, "wait") != 0)
-    return 0;
+  if (!single_tool_arg(m, &tname, &targs) || !tname || !m->next) return 0;
   size_t tlen = 0;
   const char *txt = tool_msg_text(m->next, &tlen);
   if (!txt || !tlen) return 0;
   const jval *cur = m->next->next;
   for (int step = 0; cur && cur->next && step < 16; step++) {
     const char *n2 = NULL, *a2 = NULL;
-    if (single_tool_arg(cur, &n2, &a2) && n2 && a2 && !strcmp(tname, n2) && !strcmp(targs, a2)) {
+    if (single_tool_arg(cur, &n2, &a2) && n2 && !strcmp(tname, n2)) {
       size_t l2 = 0;
       const char *tx2 = tool_msg_text(cur->next, &l2);
-      if (tx2 && l2 == tlen && !memcmp(txt, tx2, tlen)) return 1;
+      if (tx2 && l2 == tlen && !memcmp(txt, tx2, tlen)) {
+        if (targs && a2 && !strcmp(targs, a2)) return 1;
+        if (tlen >= 32) return 1;
+      }
     }
     cur = cur->next;
   }
